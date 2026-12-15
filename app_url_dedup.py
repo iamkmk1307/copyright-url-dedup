@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import tkinter as tk
@@ -7,7 +8,13 @@ from urllib.parse import urlparse
 import pandas as pd
 
 
-APP_TITLE = "저작권 URL 중복검사기 v1.4 (단독 실행판)"
+APP_TITLE = "저작권 URL 중복검사기 v1.5 (단독 실행판)"
+
+DOMAIN_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[:/?#].*)?$",
+    re.IGNORECASE,
+)
+NUMERIC_ID_RE = re.compile(r"^\d{5,12}(?:\.0)?$")
 
 
 def get_config_file():
@@ -78,18 +85,77 @@ def detect_header_row(preview):
         row_vals = [normalize_col_name(v) for v in preview.iloc[r_idx].tolist() if pd.notna(v)]
         if any(v in exact_url_names for v in row_vals):
             return r_idx, True
-        if any("url" in v and "한글" not in v for v in row_vals):
+        if any("url" in v and "한글" not in v and len(v) <= 15 for v in row_vals):
             return r_idx, True
     return 0, False
 
 
+def is_url_like(val):
+    if pd.isna(val):
+        return False
+    s = str(val).strip()
+    if not s or " " in s or len(s) < 4:
+        return False
+    if s.startswith(("http://", "https://")):
+        return True
+    if DOMAIN_RE.match(s):
+        host = s.split("/")[0].split(":")[0]
+        tld = host.rsplit(".", 1)[-1]
+        return tld.isalpha() and 2 <= len(tld) <= 12
+    return False
+
+
+def is_id_like(val):
+    if pd.isna(val):
+        return False
+    return bool(NUMERIC_ID_RE.match(str(val).strip()))
+
+
+def infer_columns_by_content(df):
+    """헤더 행이 없는 파일에서 셀 값 패턴으로 URL 열과 접수(등록)번호 열을 자동 추론"""
+    sample = df.head(100)
+    total_rows = max(len(sample), 1)
+
+    best_url_col = None
+    best_url_score = 0.0
+    for col in df.columns:
+        vals = sample[col].dropna()
+        if len(vals) == 0:
+            continue
+        url_hits = sum(1 for v in vals if is_url_like(v))
+        ratio = url_hits / len(vals)
+        coverage = url_hits / total_rows
+        score = ratio * 0.7 + coverage * 0.3
+        if url_hits >= max(1, min(3, len(vals))) and ratio >= 0.6 and score > best_url_score:
+            best_url_score = score
+            best_url_col = col
+
+    best_id_col = None
+    best_id_score = 0.0
+    for idx, col in enumerate(df.columns):
+        if col == best_url_col:
+            continue
+        vals = sample[col].dropna()
+        if len(vals) == 0:
+            continue
+        id_hits = sum(1 for v in vals if is_id_like(v))
+        ratio = id_hits / len(vals)
+        coverage = id_hits / total_rows
+        pos_bonus = 0.15 if idx == 0 else (0.05 if idx < 5 else 0.0)
+        score = ratio * 0.4 + coverage * 0.6 + pos_bonus
+        if id_hits >= 1 and ratio >= 0.8 and score > best_id_score:
+            best_id_score = score
+            best_id_col = col
+
+    return best_url_col, best_id_col
+
+
 def read_excel_auto(path, preferred_sheet=None):
-    """시트와 헤더 행(1~15행, 2~3행 병합 헤더 포함)을 자동으로 찾아 읽기"""
+    """시트와 헤더 유무를 자동 판별해 읽기 (헤더 없는 파일은 1행부터 전부 데이터로 읽음)"""
     ext = os.path.splitext(path)[1].lower()
     engine = "xlrd" if ext == ".xls" else "openpyxl"
     xl = pd.ExcelFile(path, engine=engine)
 
-    # 1. 시트 선택 (우선 시트가 있으면 사용, 없으면 URL 헤더가 있는 시트 탐색)
     target_sheet = xl.sheet_names[0]
     header_row = 0
     found = False
@@ -110,10 +176,14 @@ def read_excel_auto(path, preferred_sheet=None):
         if not found:
             preview = xl.parse(target_sheet, header=None, nrows=15)
 
+    if not found:
+        df = xl.parse(target_sheet, header=None)
+        return df, target_sheet, 0, False
+
     df = xl.parse(target_sheet, header=header_row)
 
-    # 2. 안건취합처럼 2~3행이 병합된 2줄 헤더 보정
-    if found and header_row + 1 < len(preview):
+    # 안건취합처럼 2~3행이 병합된 2줄 헤더 보정
+    if header_row + 1 < len(preview):
         next_row = preview.iloc[header_row + 1]
         unnamed_count = sum(1 for c in df.columns if str(c).startswith("Unnamed:"))
         next_strs = [normalize_col_name(v) for v in next_row.tolist() if pd.notna(v)]
@@ -128,17 +198,15 @@ def read_excel_auto(path, preferred_sheet=None):
             df.columns = new_cols
             df = df.iloc[1:].reset_index(drop=True)
 
-    return df, target_sheet, header_row + 1
+    return df, target_sheet, header_row + 1, True
 
 
 def find_url_col(df):
-    # 1순위: 정확히 일치
     exact_targets = ["url", "접속url", "대상url", "현재url", "사이트주소", "웹주소", "링크", "도메인"]
     for t in exact_targets:
         for col in df.columns:
             if normalize_col_name(col) == t:
                 return col
-    # 2순위: 부분 일치 (한글변환주소 제외)
     partial_targets = ["url", "주소", "링크", "도메인"]
     for t in partial_targets:
         for col in df.columns:
@@ -151,7 +219,6 @@ def find_url_col(df):
 
 
 def find_id_col(df):
-    """접수번호/등록번호 중 실제 값이 들어있는 열을 우선 선택"""
     candidates = []
     priority_keywords = ["접수번호", "등록번호", "기존접수번호", "관리번호", "심의번호", "번호", "id"]
     for kw in priority_keywords:
@@ -175,37 +242,41 @@ def find_date_col(df):
 
 
 def run_process(daily_path, block_path):
-    df_block, block_sheet, block_hrow = read_excel_auto(block_path, preferred_sheet="차단목록")
-    df_daily, daily_sheet, daily_hrow = read_excel_auto(daily_path)
+    df_block, block_sheet, block_hrow, block_has_hdr = read_excel_auto(
+        block_path, preferred_sheet="차단목록"
+    )
+    df_daily, daily_sheet, daily_hrow, daily_has_hdr = read_excel_auto(daily_path)
 
-    block_url_col = find_url_col(df_block)
-    daily_url_col = find_url_col(df_daily)
+    if block_has_hdr:
+        block_url_col = find_url_col(df_block)
+        block_id_col = find_id_col(df_block)
+        block_date_col = find_date_col(df_block)
+    else:
+        block_url_col, block_id_col = infer_columns_by_content(df_block)
+        block_date_col = None
 
-    if not block_url_col:
-        cols_preview = ", ".join(map(str, df_block.columns[:12]))
+    if daily_has_hdr:
+        daily_url_col = find_url_col(df_daily)
+        daily_id_col = find_id_col(df_daily)
+    else:
+        daily_url_col, daily_id_col = infer_columns_by_content(df_daily)
+
+    if block_url_col is None:
         raise ValueError(
             f"[기준 파일]에서 URL 열을 찾을 수 없습니다.\n"
-            f"- 읽은 시트/행: {block_sheet} ({block_hrow}행)\n"
-            f"- 감지된 열 이름: {cols_preview}"
+            f"- 시트: {block_sheet} (헤더 {'있음' if block_has_hdr else '없음'})"
         )
 
-    if not daily_url_col:
-        cols_preview = ", ".join(map(str, df_daily.columns[:12]))
+    if daily_url_col is None:
         raise ValueError(
             f"[검사할 일일 파일]에서 URL 열을 찾을 수 없습니다.\n"
-            f"- 읽은 시트/행: {daily_sheet} ({daily_hrow}행)\n"
-            f"- 감지된 열 이름: {cols_preview}"
+            f"- 시트: {daily_sheet} (헤더 {'있음' if daily_has_hdr else '없음'})"
         )
 
-    block_id_col = find_id_col(df_block)
-    block_date_col = find_date_col(df_block)
-    daily_id_col = find_id_col(df_daily)
-
-    if not daily_id_col:
-        cols_preview = ", ".join(map(str, df_daily.columns[:12]))
+    if daily_id_col is None:
         raise ValueError(
             f"[검사할 일일 파일]에서 접수번호(또는 등록번호) 열을 찾을 수 없습니다.\n"
-            f"- 감지된 열 이름: {cols_preview}"
+            f"- 시트: {daily_sheet}"
         )
 
     df_block["검사용_도메인"] = df_block[block_url_col].apply(extract_domain)
@@ -213,9 +284,10 @@ def run_process(daily_path, block_path):
 
     df_block_valid = df_block[df_block["검사용_도메인"] != ""].copy()
 
-    # 결정일 열이 있으면 최신순으로 정렬해 가장 최근 이력을 매핑
-    if block_date_col:
-        df_block_valid["_정렬결정일"] = pd.to_datetime(df_block_valid[block_date_col], errors="coerce")
+    if block_date_col is not None:
+        df_block_valid["_정렬결정일"] = pd.to_datetime(
+            df_block_valid[block_date_col], errors="coerce"
+        )
         df_block_valid = df_block_valid.sort_values(by="_정렬결정일", ascending=False)
 
     mapping_dict = {}
@@ -224,11 +296,11 @@ def run_process(daily_path, block_path):
         if dom in mapping_dict:
             continue
 
-        bid = clean_id(row[block_id_col]) if block_id_col else ""
+        bid = clean_id(row[block_id_col]) if block_id_col is not None else ""
         bid = bid if bid else "번호없음"
         b_url = str(row[block_url_col]).strip() if pd.notna(row[block_url_col]) else "URL없음"
 
-        if block_date_col and pd.notna(row.get("_정렬결정일")):
+        if block_date_col is not None and pd.notna(row.get("_정렬결정일")):
             b_date = row["_정렬결정일"].strftime("%Y-%m-%d")
             mapping_dict[dom] = f"[{b_date} / 접수번호 {bid} / {b_url}]"
         else:
@@ -341,8 +413,8 @@ class App:
         self.result_text.insert(
             tk.END,
             "기준 파일은 한 번 선택하면 자동 기억됩니다.\n"
-            "검사할 파일을 고르고 [중복 검사 시작하기]를 누르세요.\n"
-            "(1~15행 헤더 자동 탐색 / 상세 엑셀 _중복검사완료.xlsx 자동 생성)",
+            "헤더(1행 제목)가 없는 사무처 내보내기 파일도 자동 인식합니다.\n"
+            "검사할 파일을 고르고 [중복 검사 시작하기]를 누르세요.",
         )
 
     def select_block(self):
